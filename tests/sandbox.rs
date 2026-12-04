@@ -60,7 +60,10 @@ fn writes_inside_cwd_are_allowed() {
     let student = root.join("student");
     let output = run(&student, &["/bin/sh", "-c", "printf hi > inside.txt"]);
     assert!(output.status.success(), "{}", describe(&output));
-    assert_eq!(fs::read_to_string(student.join("inside.txt")).unwrap(), "hi");
+    assert_eq!(
+        fs::read_to_string(student.join("inside.txt")).unwrap(),
+        "hi"
+    );
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -119,7 +122,10 @@ fn home_and_tmpdir_point_into_cwd() {
     let output = run(&student, &["/bin/sh", "-c", "printf '%s' \"$HOME\""]);
     assert!(output.status.success(), "{}", describe(&output));
     let expected = fs::canonicalize(&student).unwrap();
-    assert_eq!(String::from_utf8_lossy(&output.stdout), expected.to_str().unwrap());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected.to_str().unwrap()
+    );
     let output = run(&student, &["/bin/sh", "-c", "printf '%s' \"$TMPDIR\""]);
     assert!(output.status.success(), "{}", describe(&output));
     assert!(String::from_utf8_lossy(&output.stdout).ends_with("/.tmp"));

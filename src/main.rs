@@ -29,6 +29,12 @@ const EXIT_SANDBOX: u8 = 126;
 /// `execvp` of the target program failed.
 #[cfg(target_os = "linux")]
 const EXIT_EXEC: u8 = 127;
+/// Default `PATH` inside the sandbox. The shared read-only Python environment
+/// (`/opt/dip/py`, granted `rx` by the policy) precedes the system directories
+/// so that `python3` resolves to the warmed venv; see `vm_setup_python.sh` in
+/// the deployment scripts.
+#[cfg(target_os = "linux")]
+const DEFAULT_PATH: &str = "/opt/dip/py/bin:/usr/local/bin:/usr/bin:/bin";
 
 fn main() -> ExitCode {
     let mut argv = std::env::args_os();
@@ -255,10 +261,11 @@ mod args {
         if !path.is_absolute() {
             return Err(UsageError::CwdNotAbsolute(path));
         }
-        let canonical = std::fs::canonicalize(&path).map_err(|source| UsageError::CwdUnresolvable {
-            path: path.clone(),
-            source,
-        })?;
+        let canonical =
+            std::fs::canonicalize(&path).map_err(|source| UsageError::CwdUnresolvable {
+                path: path.clone(),
+                source,
+            })?;
         if canonical == Path::new("/") {
             return Err(UsageError::CwdIsFilesystemRoot);
         }
@@ -278,7 +285,10 @@ mod args {
         }
 
         fn existing_dir() -> String {
-            std::env::temp_dir().to_str().expect("temp dir is UTF-8").to_owned()
+            std::env::temp_dir()
+                .to_str()
+                .expect("temp dir is UTF-8")
+                .to_owned()
         }
 
         fn run_of(action: Action) -> Invocation {
@@ -306,7 +316,10 @@ mod args {
         fn requires_mandatory_separator() {
             let dir = existing_dir();
             let error = parse_args(&["--cwd", &dir, "bash"]).unwrap_err();
-            assert!(matches!(error, UsageError::UnexpectedArgument(_)), "{error}");
+            assert!(
+                matches!(error, UsageError::UnexpectedArgument(_)),
+                "{error}"
+            );
         }
 
         #[test]
@@ -319,7 +332,10 @@ mod args {
         fn rejects_duplicate_cwd() {
             let dir = existing_dir();
             let error = parse_args(&["--cwd", &dir, "--cwd", &dir, "--", "true"]).unwrap_err();
-            assert!(matches!(error, UsageError::DuplicateOption("--cwd")), "{error}");
+            assert!(
+                matches!(error, UsageError::DuplicateOption("--cwd")),
+                "{error}"
+            );
         }
 
         #[test]
@@ -363,9 +379,11 @@ mod args {
         fn rejects_malformed_env() {
             let dir = existing_dir();
             for bad in ["NOEQUALS", "1BAD=x", "=x", "BAD-NAME=x"] {
-                let error =
-                    parse_args(&["--env", bad, "--cwd", &dir, "--", "true"]).unwrap_err();
-                assert!(matches!(error, UsageError::MalformedEnv(_)), "{bad}: {error}");
+                let error = parse_args(&["--env", bad, "--cwd", &dir, "--", "true"]).unwrap_err();
+                assert!(
+                    matches!(error, UsageError::MalformedEnv(_)),
+                    "{bad}: {error}"
+                );
             }
         }
 
@@ -383,7 +401,10 @@ mod args {
                 .expect("temp dir is UTF-8")
                 .to_owned();
             let error = parse_args(&["--cwd", &missing, "--", "true"]).unwrap_err();
-            assert!(matches!(error, UsageError::CwdUnresolvable { .. }), "{error}");
+            assert!(
+                matches!(error, UsageError::CwdUnresolvable { .. }),
+                "{error}"
+            );
         }
 
         #[cfg(unix)]
@@ -414,7 +435,10 @@ mod sandbox {
     use std::process::ExitCode;
 
     use crate::args::Invocation;
-    use crate::{EXIT_EXEC, EXIT_SANDBOX, EXIT_UNAVAILABLE, RO_PATHS, RW_PATHS, RX_PATHS, X_PATHS};
+    use crate::{
+        DEFAULT_PATH, EXIT_EXEC, EXIT_SANDBOX, EXIT_UNAVAILABLE, RO_PATHS, RW_PATHS, RX_PATHS,
+        X_PATHS,
+    };
 
     // Landlock filesystem access rights (uapi/linux/landlock.h).
     const ACCESS_FS_EXECUTE: u64 = 1 << 0;
@@ -504,10 +528,7 @@ mod sandbox {
         match exec(&invocation.program, &invocation.argv) {
             Ok(never) => match never {},
             Err(error) => {
-                eprintln!(
-                    "dip-exec: cannot exec {:?}: {error}",
-                    invocation.program
-                );
+                eprintln!("dip-exec: cannot exec {:?}: {error}", invocation.program);
                 ExitCode::from(EXIT_EXEC)
             }
         }
@@ -662,9 +683,7 @@ mod sandbox {
             libc::S_IFCHR | libc::S_IFBLK => {
                 access & (ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE | ACCESS_FS_IOCTL_DEV)
             }
-            libc::S_IFIFO | libc::S_IFSOCK => {
-                access & (ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE)
-            }
+            libc::S_IFIFO | libc::S_IFSOCK => access & (ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE),
             _ => 0,
         }
     }
@@ -714,7 +733,8 @@ mod sandbox {
                     .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
             );
         }
-        let mut pointers: Vec<*const libc::c_char> = c_args.iter().map(|arg| arg.as_ptr()).collect();
+        let mut pointers: Vec<*const libc::c_char> =
+            c_args.iter().map(|arg| arg.as_ptr()).collect();
         pointers.push(std::ptr::null());
         // SAFETY: `pointers` is a NULL-terminated array of valid pointers that
         // outlive the call.
@@ -730,7 +750,12 @@ mod sandbox {
         unsafe { libc::clearenv() };
 
         let cwd = invocation.cwd.as_os_str();
-        setenv("PATH", OsStr::new("/usr/local/bin:/usr/bin:/bin"))?;
+        // The shared read-only Python environment comes first: `python3` inside
+        // the sandbox must resolve to the warmed venv (numpy/pandas/matplotlib/
+        // python-pptx/reportlab...), not to the bare system interpreter. A
+        // missing directory is simply skipped by PATH lookup, so images without
+        // that environment degrade to the system python.
+        setenv("PATH", OsStr::new(DEFAULT_PATH))?;
         setenv("HOME", cwd)?;
         for (name, subdir) in [
             ("TMPDIR", ".tmp"),
@@ -740,6 +765,11 @@ mod sandbox {
         ] {
             setenv(name, invocation.cwd.join(subdir).as_os_str())?;
         }
+        // joblib probes /dev/shm, which the sandbox deliberately does not grant
+        // (it is a multi-tenant shared page cache). Without this the first
+        // scikit-learn import prints a PermissionError warning; serial mode is
+        // the intended behaviour for student-sized workloads.
+        setenv("JOBLIB_MULTIPROCESSING", OsStr::new("0"))?;
         for (key, value) in &invocation.env {
             setenv(key, value)?;
         }
@@ -774,8 +804,8 @@ mod sandbox {
 
 #[cfg(not(target_os = "linux"))]
 mod sandbox {
-    use crate::args::Invocation;
     use crate::EXIT_UNAVAILABLE;
+    use crate::args::Invocation;
     use std::process::ExitCode;
 
     pub fn run(_invocation: Invocation) -> ExitCode {

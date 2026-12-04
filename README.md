@@ -51,11 +51,12 @@ student code). The wrapper then sets:
 
 | Variable | Value |
 |---|---|
-| `PATH` | `/usr/local/bin:/usr/bin:/bin` (override with `--env`) |
+| `PATH` | `/opt/dip/py/bin:/usr/local/bin:/usr/bin:/bin` — the shared read-only Python venv first, so `python3` is the warmed scientific/office stack (override with `--env`) |
 | `HOME` | `<cwd>` |
 | `TMPDIR` | `<cwd>/.tmp` |
 | `XDG_CACHE_HOME` / `XDG_CONFIG_HOME` | `<cwd>/.cache` / `<cwd>/.config` |
 | `PYTHONPYCACHEPREFIX` | `<cwd>/.pycache` (keeps shared site-packages read-only) |
+| `JOBLIB_MULTIPROCESSING` | `0` (no `/dev/shm` grant: joblib/sklearn stay serial) |
 
 Scratch directories are created (best effort) before the rules are applied.
 Anything else the student process needs must be passed with `--env KEY=VALUE`.
@@ -104,3 +105,7 @@ the binary is made immutable.
   never restricted — only the spawned wrapper is.
 - The wrapper never forks: the server spawns it via `posix_spawn`, so no
   multi-threaded fork/exec hazard exists.
+
+## License
+
+AGPL-3.0-or-later — see [LICENSE](LICENSE).
