@@ -61,15 +61,33 @@ student code). The wrapper then sets:
 Scratch directories are created (best effort) before the rules are applied.
 Anything else the student process needs must be passed with `--env KEY=VALUE`.
 
+## Usage
+
+```text
+dip-exec --cwd <DIR> [--env KEY=VALUE]... [--kill-after SECS] -- <PROGRAM> [ARGS...]
+dip-exec --policy
+dip-exec --help
+```
+
+With `--kill-after` the wrapper forks a root **watchdog**: the child continues
+into the sandbox, the parent stays root and SIGKILLs the child's whole process
+group when the deadline expires. The server — unprivileged once student code
+drops to the student account — cannot signal that tree itself, so the timeout
+enforcement lives in the wrapper. The parent also closes its stdio copies so
+the server's output readers see EOF exactly when the student tree dies.
+
 ## Policy file
 
 `config/sandbox.conf`, line-oriented:
 
 ```text
-ro <ABSOLUTE_PATH>   read_file + read_dir
-rx <ABSOLUTE_PATH>   ro + execute
-x  <ABSOLUTE_PATH>   execute only (directory traversal / exec)
-rw <ABSOLUTE_PATH>   full filesystem rights
+ro <ABSOLUTE_PATH>    read_file + read_dir
+rx <ABSOLUTE_PATH>    ro + execute
+x  <ABSOLUTE_PATH>    execute only (directory traversal / exec)
+rw <ABSOLUTE_PATH>    full filesystem rights
+net deny              reject every TCP bind/connect (Landlock network scope)
+user <NAME>           drop privileges to this account before exec (root only)
+rlimit <RES> <S> <H>  setrlimit before exec: cpu/fsize/nofile/nproc/as/memlock/core
 ```
 
 Landlock only reaches a path if every ancestor directory carries the EXECUTE
@@ -99,12 +117,34 @@ the binary is made immutable.
 
 - Kernel-enforced path boundary; the application-level PathGuard remains the
   first layer (per-student routing, fail-closed on its own).
-- Landlock does **not** mediate: network access, CPU/memory/IO quotas (use
-  cgroup v2), or ptrace (rely on `kernel.yama.ptrace_scope`).
+- **Privilege drop.** When the policy declares `user`, the wrapper must start
+  as root (install as `4750 root:dip`: setuid root, executable only by the
+  server's group) and execs the target under the student account. Landlock has
+  no read-deny, so without the drop every world-readable file on the host —
+  `/etc/shadow` among them, if the policy grants `ro /etc` as a whole — is
+  readable from inside the sandbox. The shipped config instead whitelists
+  individual `/etc` entries.
+- **Network deny.** `net deny` scopes out TCP bind/connect through the
+  Landlock network scope (ABI 4 / Linux 6.7+; older kernels fail closed with
+  exit 125). A built-in seccomp filter (deny-by-default over the kernel attack
+  surface) cuts the remaining families: `socket()` outside AF_UNIX, the
+  clone(2) namespace bits, `clone3` (ENOSYS so glibc falls back to an
+  inspected clone), ptrace/process_vm_*, the mount family, BPF, modules,
+  kexec, keyrings, userfaultfd, mknod, and the *setuid family.
+- **Resource limits.** `rlimit` directives bound per-process CPU, address
+  space, process count, file size, and descriptors. RLIMIT_CORE is pinned to
+  0: core dumps are memory disclosures. A hard cgroup-v2 tree limit (memory,
+  pids) remains the recommended second layer.
 - Landlock restrictions are irreversible and per-process; the server process is
-  never restricted — only the spawned wrapper is.
-- The wrapper never forks: the server spawns it via `posix_spawn`, so no
-  multi-threaded fork/exec hazard exists.
+  never restricted — only the spawned wrapper (and its child) is.
+- With `--kill-after` the wrapper forks: the watchdog parent is a plain
+  waitpid/kill loop with no student-controlled input, single-threaded before
+  the fork, and closes stdio immediately.
+- Residual, accepted: a student process that calls `setpgid` itself can escape
+  the watchdog's process-group kill (CPU/AS/FSIZE limits and the 600 s tool
+  timeout still bound it); `/dev/shm` stays world-readable (world-writable
+  access is denied by the missing write grant); process-group-crossing cgroup
+  isolation is future work.
 
 ## License
 

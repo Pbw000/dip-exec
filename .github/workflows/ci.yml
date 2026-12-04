@@ -17,6 +17,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The integration tests exercise the privilege drop: the wrapper
+      # requires the configured student account to exist (fail-closed).
+      - name: Create the student account
+        run: sudo useradd --system --no-create-home --shell /usr/sbin/nologin dip-student
+
       - name: Install pinned toolchain (rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@1.99.1
         with:

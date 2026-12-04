@@ -8,6 +8,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+/// `true` when python3 is available (used to exercise real library stacks).
+fn python3_available() -> bool {
+    Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
 
 const BIN: &str = env!("CARGO_BIN_EXE_dip-exec");
 
@@ -85,16 +94,150 @@ fn shared_read_only_paths_are_readable() {
         return;
     };
     let student = root.join("student");
-    // READ_DIR on /etc, READ_FILE on a listed entry, WRITE_FILE on /dev/null.
+    // READ_FILE on listed /etc entries must work, while listing /etc itself
+    // must be denied: the whole directory is deliberately NOT granted, so
+    // shadow/ssh/network dotfiles are invisible (they are not in the policy).
     let output = run(
         &student,
         &[
             "/bin/sh",
             "-c",
-            "ls /etc >/dev/null && head -c 1 /etc/passwd >/dev/null && printf ok >/dev/null",
+            "head -c 1 /etc/passwd >/dev/null && ls /etc/ld.so.cache >/dev/null && ! ls /etc >/dev/null 2>&1",
         ],
     );
     assert!(output.status.success(), "{}", describe(&output));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Student code must land unprivileged. As root (CI, production server) the
+/// wrapper drops to the configured account; as any other caller the policy
+/// forces exit 126 (fail-closed), because the drop is mandatory.
+#[test]
+fn student_code_runs_unprivileged() {
+    let Some(root) = sandbox_root("drop") else {
+        return;
+    };
+    let student = root.join("student");
+    let output = run(&student, &["/bin/sh", "-c", "id -u"]);
+    if output.status.code() == Some(126) {
+        // Not started as root: fail-closed is the documented behaviour.
+        fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    assert!(output.status.success(), "{}", describe(&output));
+    let uid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    assert_ne!(uid, "0", "student code ran as root: uid={uid}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Outbound TCP must be denied by the Landlock network scope (kernel ABI 4+):
+/// connect fails with EACCES (PermissionError), not ECONNREFUSED, which
+/// distinguishes the sandbox from an empty port.
+#[test]
+fn outbound_tcp_is_denied() {
+    if !python3_available() {
+        eprintln!("skipping outbound_tcp_is_denied: no python3");
+        return;
+    }
+    let Some(root) = sandbox_root("net") else {
+        return;
+    };
+    let student = root.join("student");
+    let output = run(
+        &student,
+        &[
+            "python3",
+            "-c",
+            "import socket; socket.create_connection((\"127.0.0.1\", 1), 1)",
+        ],
+    );
+    assert!(!output.status.success(), "{}", describe(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("PermissionError"), "stderr: {stderr}");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The seccomp filter must deny the classic pre-escape primitives: user
+/// namespace creation (unshare -Ur) and ptrace. Both fail with EPERM.
+#[test]
+fn kernel_attack_surface_is_blocked() {
+    let Some(root) = sandbox_root("seccomp") else {
+        return;
+    };
+    let student = root.join("student");
+
+    let unshare = run(&student, &["/usr/bin/unshare", "-Ur", "true"]);
+    assert!(
+        !unshare.status.success(),
+        "unshare -Ur unexpectedly succeeded: {}",
+        describe(&unshare)
+    );
+
+    if python3_available() {
+        let ptrace = run(
+            &student,
+            &[
+                "python3",
+                "-c",
+                "import ctypes; libc=ctypes.CDLL(\"libc.so.6\", use_errno=True); \
+                 libc.ptrace(16, 1, 0, 0); \
+                 raise SystemExit(f\"errno={ctypes.get_errno()}\")",
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&ptrace.stderr);
+        assert!(stderr.contains("errno=1"), "ptrace errno: {stderr}");
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The baked rlimits must be visible inside the sandbox (bash `ulimit`
+/// reports soft limits): nproc 12, nofile 256, core 0 per sandbox.conf.
+#[test]
+fn rlimits_are_applied() {
+    let Some(root) = sandbox_root("rlimit") else {
+        return;
+    };
+    let student = root.join("student");
+    // bash, not dash: dash's ulimit builtin does not understand `-u`.
+    let output = run(
+        &student,
+        &[
+            "/bin/bash",
+            "-c",
+            "echo \"$(ulimit -u) $(ulimit -n) $(ulimit -c)\"",
+        ],
+    );
+    assert!(output.status.success(), "{}", describe(&output));
+    let values = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    assert_eq!(values, "12 256 0", "soft limits inside the sandbox");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// `--kill-after` must SIGKILL the hung student tree from the root watchdog
+/// and surface it as exit 137 (128+SIGKILL), well below the 60 s sleep.
+#[test]
+fn kill_after_terminates_hung_students() {
+    let Some(root) = sandbox_root("watchdog") else {
+        return;
+    };
+    let student = root.join("student");
+    let started = Instant::now();
+    let output = Command::new(BIN)
+        .arg("--cwd")
+        .arg(&student)
+        .arg("--kill-after")
+        .arg("2")
+        .arg("--")
+        .arg("/bin/sleep")
+        .arg("60")
+        .output()
+        .expect("spawn dip-exec with --kill-after");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "watchdog took {elapsed:?} to kill a 60 s sleep"
+    );
+    assert_eq!(output.status.code(), Some(137), "{}", describe(&output));
     fs::remove_dir_all(&root).unwrap();
 }
 
