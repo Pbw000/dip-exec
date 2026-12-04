@@ -1,0 +1,16 @@
+[package]
+name = "dip-exec"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Fail-closed Landlock sandbox wrapper for per-execution student code"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
