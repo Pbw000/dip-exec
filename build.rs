@@ -52,10 +52,7 @@ fn main() {
             !(class == "rw" && path == "/"),
             "line {lineno}: `rw /` would defeat the sandbox"
         );
-        if lists
-            .iter()
-            .any(|list| list.iter().any(|existing| *existing == path))
-        {
+        if lists.iter().any(|list| list.contains(&path)) {
             panic!("line {lineno}: duplicate path `{path}`");
         }
         lists[class_index].push(path);
