@@ -1,3 +1,10 @@
+> **Archived (2026-12-05).** This wrapper has been superseded by
+> [`exec-sandbox`](https://github.com/Pbw000/exec-sandbox), a rewrite on
+> memory-safe high-level crates (`landlock`, `nix`, `seccompiler`) with an
+> identical CLI, exit-code contract and policy semantics. The dip agent now
+> deploys `exec-sandbox` as its student execution backend. This repository is
+> kept read-only for history.
+
 # dip-exec
 
 Fail-closed **Landlock** sandbox wrapper for per-execution student code in the
